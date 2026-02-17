@@ -1,0 +1,211 @@
+# Dockerfile
+# CUDA 12.4 + Ubuntu 22.04
+# SSH (root:root) + X11 forwarding
+# RStudio Server (PAM login) + JupyterLab (no token/pass)
+# Conda env from py311-gpu-img.yml auto-activated
+# X11 runtime libs + Xvfb (X11 "running" inside container)
+# Fiji (ImageJ) + 3D Slicer install + launch wrappers
+
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=Etc/UTC \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+ARG CONDA_DIR=/opt/conda
+ARG CONDA_ENV_NAME=py311-gpu-img
+ENV PATH="${CONDA_DIR}/bin:${PATH}"
+ENV CONDA_OVERRIDE_CUDA=12.4
+
+# -----------------------------
+# OS deps
+# -----------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl wget git unzip nano \
+    tini supervisor \
+    openssh-server \
+    bash-completion \
+    build-essential pkg-config gfortran \
+    r-base r-base-dev \
+    libcurl4-openssl-dev libssl-dev libxml2-dev \
+    libgit2-dev \
+    libcairo2-dev libxt-dev libfontconfig1-dev \
+    libharfbuzz-dev libfribidi-dev \
+    libfreetype6-dev libpng-dev libjpeg-dev libtiff5-dev \
+    libudunits2-dev \
+    libgdal-dev libgeos-dev libproj-dev \
+    libopenblas-dev liblapack-dev libblas-dev \
+    libsqlite3-dev libpq-dev \
+    libicu-dev libpcre2-dev \
+    liblzma-dev libzstd-dev \
+    pandoc default-jdk gdebi-core psmisc libclang-dev lsb-release sudo \
+    # PAM (for RStudio auth) + X11 forwarding
+    libpam0g \
+    xauth \
+    # X11 runtime libs commonly needed by GUI apps (Slicer/ImageJ)
+    libx11-6 libxext6 libxrender1 libxtst6 libxi6 libxrandr2 libxfixes3 libxcomposite1 libxdamage1 \
+    libxkbcommon0 libgl1 libglu1-mesa libglib2.0-0 libsm6 libice6 libnss3 libasound2 \
+    mesa-utils \
+    # "X11 running in container" option
+    xvfb \
+ && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------
+# RStudio Server (Jammy/Ubuntu 22.04)
+# -----------------------------
+ARG RSTUDIO_DEB_URL="https://download2.rstudio.org/server/jammy/amd64/rstudio-server-2026.01.0-392-amd64.deb"
+RUN wget -qO /tmp/rstudio-server.deb "${RSTUDIO_DEB_URL}" \
+ && gdebi -n /tmp/rstudio-server.deb \
+ && rm -f /tmp/rstudio-server.deb
+
+# -----------------------------
+# Create rstudio user (for sessions) + set passwords (out-of-box)
+# -----------------------------
+RUN useradd -m -s /bin/bash rstudio \
+ && echo "rstudio:rstudio" | chpasswd \
+ && echo "root:root" | chpasswd \
+ && mkdir -p /yohai-test/workspace \
+ && chown -R rstudio:rstudio /yohai-test/workspace \
+ && mkdir -p /var/lib/rstudio-server /var/log/rstudio/rstudio-server /var/run/rstudio-server \
+ && chown -R rstudio:rstudio /var/lib/rstudio-server /var/log/rstudio /var/run/rstudio-server \
+ && chmod 1777 /tmp
+
+# -----------------------------
+# RStudio PAM config (you were missing /etc/pam.d/rstudio)
+# -----------------------------
+RUN cat >/etc/pam.d/rstudio <<'EOF'
+#%PAM-1.0
+@include common-auth
+@include common-account
+@include common-password
+@include common-session
+EOF
+
+# -----------------------------
+# RStudio Server config (PAM login ON)
+# NOTE: "auth-none-user" is NOT supported in your build; do not use it.
+# -----------------------------
+RUN mkdir -p /etc/rstudio \
+ && cat >/etc/rstudio/rserver.conf <<'EOF'
+www-address=0.0.0.0
+www-port=8787
+server-user=rstudio
+auth-none=0
+www-enable-origin-check=0
+EOF
+
+# -----------------------------
+# Miniconda + env from YAML (STRICT: conda)
+# -----------------------------
+ARG MINICONDA_URL="https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh"
+RUN wget -qO /tmp/miniconda.sh "${MINICONDA_URL}" \
+ && bash /tmp/miniconda.sh -b -p "${CONDA_DIR}" \
+ && rm -f /tmp/miniconda.sh
+
+# Accept Anaconda TOS (non-interactive)
+RUN conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main \
+ && conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r
+
+# Cache-friendly: only YAML before env build
+COPY py311-gpu-img.yml /tmp/py311-gpu-img.yml
+RUN conda env create -f /tmp/py311-gpu-img.yml \
+ && conda clean -a -y
+
+# Auto-activate conda env in console + SSH
+RUN mkdir -p /etc/profile.d \
+ && printf '. "%s/etc/profile.d/conda.sh"\nconda activate %s\n' "${CONDA_DIR}" "${CONDA_ENV_NAME}" \
+    > /etc/profile.d/conda-env.sh \
+ && chmod +x /etc/profile.d/conda-env.sh \
+ && printf '\n# auto-activate conda env\nsource /etc/profile.d/conda-env.sh\n' >> /etc/bash.bashrc \
+ && printf '\n# auto-activate conda env\nsource /etc/profile.d/conda-env.sh\n' >> /root/.bashrc \
+ && printf '\n# auto-activate conda env\nsource /etc/profile.d/conda-env.sh\n' >> /root/.profile \
+ && printf '\n# auto-activate conda env\nsource /etc/profile.d/conda-env.sh\n' >> /home/rstudio/.bashrc \
+ && chown rstudio:rstudio /home/rstudio/.bashrc
+
+# Make pip downloads more resilient (fix ReadTimeoutError during build)
+ENV PIP_DEFAULT_TIMEOUT=600 \
+    PIP_RETRIES=25 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Force jsonschema 4.x inside the created conda env (even if something pulled 3.2.0)
+RUN /opt/conda/envs/${CONDA_ENV_NAME}/bin/python -m pip install --no-cache-dir -U \
+      "jsonschema>=4.19.0" \
+      "referencing>=0.30.0" \
+      "rpds-py>=0.10.6" \
+ && /opt/conda/envs/${CONDA_ENV_NAME}/bin/python -c "import jsonschema; print('jsonschema', jsonschema.__version__)" \
+ && /opt/conda/envs/${CONDA_ENV_NAME}/bin/python -m pip check || true
+
+# -----------------------------
+# R packages
+# -----------------------------
+COPY R_packages.txt /tmp/R_packages.txt
+RUN R -q -e 'options(repos=c(CRAN="https://cloud.r-project.org")); \
+            pkgs <- readLines("/tmp/R_packages.txt", warn=FALSE); \
+            pkgs <- trimws(pkgs); \
+            pkgs <- pkgs[nzchar(pkgs)]; \
+            dir.create("/var/log", showWarnings=FALSE, recursive=TRUE); \
+            sink("/var/log/R_packages_install.log", split=FALSE); \
+            on.exit(sink(), add=TRUE); \
+            install.packages(unique(pkgs), Ncpus=max(1, parallel::detectCores()-1));'
+
+# -----------------------------
+# SSH config (root:root) + X11 forwarding
+# -----------------------------
+RUN mkdir -p /var/run/sshd \
+ && sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config \
+ && sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config \
+ && sed -i 's/^#\?X11Forwarding .*/X11Forwarding yes/' /etc/ssh/sshd_config \
+ && sed -i 's/^#\?X11UseLocalhost .*/X11UseLocalhost yes/' /etc/ssh/sshd_config \
+ && sed -i 's/^#\?X11DisplayOffset .*/X11DisplayOffset 10/' /etc/ssh/sshd_config
+
+# -----------------------------
+# Jupyter config: no token/password on 8888
+# -----------------------------
+RUN mkdir -p /root/.jupyter \
+ && cat >/root/.jupyter/jupyter_server_config.py <<'EOF'
+c.ServerApp.ip = "0.0.0.0"
+c.ServerApp.port = 8888
+c.ServerApp.open_browser = False
+c.ServerApp.token = ""
+c.ServerApp.password = ""
+c.ServerApp.allow_root = True
+c.ServerApp.disable_check_xsrf = True
+EOF
+
+# -----------------------------
+# Fiji (ImageJ) + 3D Slicer
+# Fiji "latest" link is stable.
+# Slicer URL: default is a best-effort stable download endpoint; you can override at build time if needed.
+# -----------------------------
+ARG FIJI_URL="https://downloads.imagej.net/fiji/latest/fiji-latest-linux64-jdk.zip"
+ARG SLICER_URL="https://download.slicer.org/download?os=linux&stability=release"
+
+RUN mkdir -p /opt/Fiji /opt/Slicer \
+ && echo "Downloading Fiji from: ${FIJI_URL}" \
+ && wget -qO /tmp/fiji.zip "${FIJI_URL}" \
+ && unzip -q /tmp/fiji.zip -d /opt \
+ && rm -f /tmp/fiji.zip \
+ && if [ -d /opt/Fiji.app ]; then mv /opt/Fiji.app /opt/Fiji; fi \
+ && ln -sf /opt/Fiji/fiji-linux-x64 /usr/local/bin/imagej \
+ && chmod +x /opt/Fiji/fiji-linux-x64
+
+# Slicer: download tarball (URL may redirect)
+RUN echo "Downloading Slicer from: ${SLICER_URL}" \
+ && mkdir -p /tmp/slicer \
+ && curl -fsSL -o /tmp/slicer.tar.gz -L "${SLICER_URL}" \
+ && tar -xzf /tmp/slicer.tar.gz -C /opt/Slicer --strip-components=1 \
+ && rm -f /tmp/slicer.tar.gz \
+ && ln -sf /opt/Slicer/Slicer /usr/local/bin/slicer \
+ && chmod +x /usr/local/bin/slicer
+
+# -----------------------------
+# Supervisord + entrypoint
+# -----------------------------
+COPY supervisord.conf /etc/supervisor/conf.d/supervisord.conf
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+EXPOSE 22 8787 8888
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]
